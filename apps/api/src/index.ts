@@ -1,3 +1,4 @@
+export { PosterRenderEvents } from "./poster-render-events-stub";
 import {
   createExcerpt,
   docToText,

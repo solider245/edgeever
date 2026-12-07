@@ -37,6 +37,25 @@ const DEFAULT_SESSION_TTL_DAYS = 400;
 const MAX_SESSION_TTL_DAYS = 400;
 const SESSION_LAST_SEEN_UPDATE_INTERVAL_MS = 60 * 60 * 1000;
 const API_TOKEN_LAST_USED_UPDATE_INTERVAL_MS = 60 * 60 * 1000;
+
+/**
+ * Bookkeeping timestamps must never fail a request.
+ *
+ * `last_used_at` / `last_seen_at` are opportunistic writes made while
+ * authenticating. Awaiting them unguarded meant a rejected write (for example
+ * D1's free-tier daily row-write limit) turned every request into a 500 —
+ * including read-only calls such as `list_notebooks`. Because the timestamp
+ * never advanced, the "needs touch" condition stayed true, so every later call
+ * retried the same failing write.
+ */
+export const bestEffort = async (label: string, run: () => Promise<unknown>): Promise<void> => {
+  try {
+    await run();
+  } catch (error) {
+    console.warn(`EdgeEver skipped ${label}`, error);
+  }
+};
+
 const clampNumber = (value: number, min: number, max: number) =>
   Number.isNaN(value) ? min : Math.min(Math.max(value, min), max);
 
@@ -278,11 +297,13 @@ const authenticateBearerToken = async (c: AppContext, touch: boolean): Promise<A
   ) {
     const now = isoNow();
     const cutoff = new Date(Date.now() - API_TOKEN_LAST_USED_UPDATE_INTERVAL_MS).toISOString();
-    await c.env.storage.db.prepare(
-      `UPDATE api_tokens
-       SET last_used_at = ?
-       WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)`,
-    ).bind(now, row.id, cutoff).run();
+    await bestEffort("api token last_used_at", () =>
+      c.env.storage.db.prepare(
+        `UPDATE api_tokens
+         SET last_used_at = ?
+         WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)`,
+      ).bind(now, row.id, cutoff).run()
+    );
   }
 
   return {
@@ -324,11 +345,13 @@ const authenticateSessionToken = async (c: AppContext, token: string, touch: boo
     && (!Number.isFinite(lastSeenAt) || lastSeenAt <= Date.now() - SESSION_LAST_SEEN_UPDATE_INTERVAL_MS)
   ) {
     const cutoff = new Date(Date.now() - SESSION_LAST_SEEN_UPDATE_INTERVAL_MS).toISOString();
-    await c.env.storage.db.prepare(
-      `UPDATE sessions
-       SET last_seen_at = ?
-       WHERE id = ? AND (last_seen_at IS NULL OR last_seen_at <= ?)`,
-    ).bind(now, row.id, cutoff).run();
+    await bestEffort("session last_seen_at", () =>
+      c.env.storage.db.prepare(
+        `UPDATE sessions
+         SET last_seen_at = ?
+         WHERE id = ? AND (last_seen_at IS NULL OR last_seen_at <= ?)`,
+      ).bind(now, row.id, cutoff).run()
+    );
   }
 
   const workspace = row.workspace_id && row.role
